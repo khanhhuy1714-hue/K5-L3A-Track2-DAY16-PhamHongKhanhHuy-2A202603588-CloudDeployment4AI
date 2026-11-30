@@ -26,7 +26,20 @@ if [[ $action == deploy || $action == deploy-tf || $action == create-secret ]]; 
 fi
 
 aw() {
-  aws --region "$region" "$@"
+  # SSM names are AWS identifiers, even when they look like Unix paths.
+  local path_exclusions=${MSYS2_ARG_CONV_EXCL:-}
+  if [[ $path_exclusions != '*' ]]; then
+    path_exclusions="${path_exclusions:+$path_exclusions;}/day16/;Key=Name,Option="
+  fi
+  MSYS2_ARG_CONV_EXCL="$path_exclusions" aws --region "$region" "$@"
+}
+
+aws_file_uri() {
+  local path=$1
+  case ${OSTYPE:-} in
+    msys*|cygwin*) path=$(cygpath -am "$path") || return ;;
+  esac
+  printf 'file://%s\n' "$path"
 }
 
 load_cli_state() {
@@ -62,7 +75,9 @@ apply_stack() {
     role_flags=(--role-arn "$AWS_CLOUDFORMATION_ROLE_ARN")
   fi
   if [[ $# == 0 ]]; then
-    aw cloudformation create-stack --stack-name "$name" --template-body "file://$root/aws/infra.yaml" \
+    local template_uri
+    template_uri=$(aws_file_uri "$root/aws/infra.yaml") || return
+    aw cloudformation create-stack --stack-name "$name" --template-body "$template_uri" \
       --capabilities CAPABILITY_IAM --tags "Key=course,Value=day16" "Key=day16_owner,Value=$owner" \
       "${role_flags[@]+"${role_flags[@]}"}" --parameters "ParameterKey=StudentCidr,ParameterValue=$student_cidr"
     aw cloudformation wait stack-create-complete --stack-name "$name"
@@ -100,16 +115,17 @@ runtime_key_arn() {
     return
   fi
 
-  local arn parameter="$parameter_root/llm-api-key/$provider"
+  local arn key_uri parameter="$parameter_root/llm-api-key/$provider"
   arn=$(parameter_arn "$parameter") || return
   if [[ $arn == None ]]; then
     umask 077
     key_input=$(mktemp)
     trap 'rm -f "$key_input"' EXIT
     python3 "$root/app/read_key.py" "$env_file" |
-      python3 -c 'import json,sys; json.dump({"Name":sys.argv[1],"Value":sys.stdin.read(),"Type":"SecureString","Tags":[{"Key":"course","Value":"day16"}]}, sys.stdout)' \
-        "$parameter" > "$key_input" || return
-    aw ssm put-parameter --cli-input-json "file://$key_input" --output text >/dev/null || return
+      python3 -c 'import json,sys; json.dump({"Name":"/" + sys.argv[1],"Value":sys.stdin.read(),"Type":"SecureString","Tags":[{"Key":"course","Value":"day16"}]}, sys.stdout)' \
+        "${parameter#/}" > "$key_input" || return
+    key_uri=$(aws_file_uri "$key_input") || return
+    aw ssm put-parameter --cli-input-json "$key_uri" --output text >/dev/null || return
     arn=$(parameter_arn "$parameter") || return
   fi
 
@@ -235,8 +251,9 @@ case "$action" in
     key_input=$(mktemp)
     trap 'rm -f "$key_input"' EXIT
     python3 "$root/app/read_key.py" "$env_file" > "$key_input"
+    key_uri=$(aws_file_uri "$key_input")
     aw secretsmanager create-secret --name "day16/$name/llm-api-key/$provider" \
-      --secret-string "file://$key_input" --tags Key=course,Value=day16 --query ARN --output text
+      --secret-string "$key_uri" --tags Key=course,Value=day16 --query ARN --output text
     ;;
   endpoint) endpoint ;;
   verify)
